@@ -7,7 +7,39 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.server import create_app  # noqa: E402
+from app.server import Job, create_app  # noqa: E402
+
+
+def _terminal_job(**overrides):
+    job = Job(id="x", prompt="p", stop_words=[], created_at=0.0)
+    job.terminal = True
+    job.state = "done"
+    for key, value in overrides.items():
+        setattr(job, key, value)
+    return job
+
+
+def test_reclaimable_state_matrix():
+    # Live jobs are never reclaimable, no matter what.
+    live = Job(id="q", prompt="p", stop_words=[], created_at=0.0)
+    assert live.reclaimable is False
+
+    # A finished job nobody ever subscribed to can be collected.
+    assert _terminal_job().reclaimable is True
+
+    # Subscribed but the terminal event was never delivered: pinned. This is
+    # the paused-reply-finished-in-background case behind the "任务不存在" bug.
+    assert _terminal_job(ever_subscribed=True, done_delivered=False).reclaimable is False
+
+    # Delivered, but a stream is still attached: stay pinned until it closes.
+    assert _terminal_job(
+        ever_subscribed=True, done_delivered=True, subscribers=1
+    ).reclaimable is False
+
+    # Delivered and idle: collection is allowed.
+    assert _terminal_job(
+        ever_subscribed=True, done_delivered=True, subscribers=0
+    ).reclaimable is True
 
 
 class ScriptedGenerator:
@@ -110,11 +142,11 @@ def done_of(events):
 
 @pytest.fixture
 def make_client(aiohttp_client):
-    async def _make(scripts, gate_prompt=None, fragment_delay=0.0):
+    async def _make(scripts, gate_prompt=None, fragment_delay=0.0, max_retained_jobs=None):
         generator = ScriptedGenerator(
             scripts, gate_prompt=gate_prompt, fragment_delay=fragment_delay
         )
-        app = create_app(generator)
+        app = create_app(generator, max_retained_jobs=max_retained_jobs)
         client = await aiohttp_client(app)
         return client, generator
 
@@ -418,3 +450,189 @@ async def test_stop_word_and_pause_together(make_client):
     assert combined == "keep this "
     assert done_of(rest)["matched"] == "SECRET"
     assert generator.pulled["p"] == ["keep ", "this ", "SEC", "RET"]
+
+
+async def _drain(client, job):
+    reader = SSEReader(await client.get(job["stream_url"]))
+    return await reader.collect_until_done()
+
+
+async def test_delivered_terminal_jobs_are_reclaimed_to_make_room(make_client):
+    client, _gen = await make_client({"p": ["a"]}, max_retained_jobs=3)
+
+    jobs = [await _post_job(client, "p") for _ in range(3)]
+    for job in jobs:
+        await _drain(client, job)
+
+    # Three fully delivered terminal jobs sit at the cap; a new post must evict
+    # the oldest one instead of failing.
+    fourth = await _post_job(client, "p")
+    await _drain(client, fourth)
+    gone = await client.get(f"/api/jobs/{jobs[0]['job_id']}")
+    assert gone.status == 404
+    # The newest three survive.
+    for job in jobs[1:] + [fourth]:
+        assert (await _status(client, job["job_id"]))["state"] == "done"
+
+
+async def test_terminal_job_without_subscriber_is_reclaimable(make_client):
+    client, _gen = await make_client({"p": ["a"]}, max_retained_jobs=2)
+    orphan = await _post_job(client, "p")  # nobody ever opens its SSE stream
+    for _ in range(20):
+        if (await _status(client, orphan["job_id"]))["state"] == "done":
+            break
+        await asyncio.sleep(0.05)
+
+    # Fill the cap with delivered jobs; further posts recycle the orphan.
+    for _ in range(2):
+        job = await _post_job(client, "p")
+        await _drain(client, job)
+    extra = await _post_job(client, "p")
+    await _drain(client, extra)
+    assert (await client.get(f"/api/jobs/{orphan['job_id']}")).status == 404
+
+
+async def test_paused_finished_job_is_pinned_until_done_event_delivered(make_client):
+    """The reported bug: a reply paused and finished in the background must not
+    be collected, so resume/reconnect never returns 任务不存在 -- even when the
+    SSE connection drops while delivery is paused."""
+    client, _gen = await make_client(
+        {"p": ["one ", "two ", "three"]}, fragment_delay=0.08, max_retained_jobs=2
+    )
+    paused_job = await _post_job(client, "p")
+    paused_id = paused_job["job_id"]
+    reader = SSEReader(await client.get(paused_job["stream_url"]))
+    first = await reader.next_event()
+    while first["event"] != "chunk":
+        first = await reader.next_event(timeout=5)
+
+    # Pause before the small client read buffer can fill, then drop the stream:
+    # this mirrors a page that pauses delivery and loses the connection.
+    await client.post(f"/api/jobs/{paused_id}/pause")
+    reader.close()
+    for _ in range(60):
+        status = await _status(client, paused_id)
+        if status["state"] == "done":
+            break
+        await asyncio.sleep(0.05)
+    assert status["state"] == "done" and status["paused"] is True
+
+    # Fill the store with other delivered jobs; their posts trigger recycling,
+    # but the paused, never-fully-delivered reply stays pinned.
+    for _ in range(2):
+        other = await _post_job(client, "p")
+        await _drain(client, other)
+    assert (await _status(client, paused_id))["state"] == "done"
+
+    # Resume and reconnect exactly like the page: cursor replays the missing
+    # tail in order and the terminal event is delivered once.
+    await client.post(f"/api/jobs/{paused_id}/resume")
+    resumed = SSEReader(
+        await client.get(paused_job["stream_url"] + f"?after={first['id']}")
+    )
+    rest = await resumed.collect_until_done()
+    combined = first["parsed"]["text"] + "".join(chunks_of(rest))
+    assert combined == "one two three"
+    assert done_of(rest)["reason"] == "natural"
+
+    # Now that the page holds the done event the job is reclaimable: filling
+    # the store again eventually recycles it.
+    for _ in range(3):
+        job = await _post_job(client, "p")
+        await _drain(client, job)
+    assert (await client.get(f"/api/jobs/{paused_id}")).status == 404
+
+
+async def test_resume_after_reconnect_uses_cursor_and_shows_each_chunk_once(make_client):
+    """Reconnect (with the SSE cursor) while paused: every missing fragment is
+    delivered in order and no fragment is duplicated."""
+    fragments = ["alpha ", "beta ", "gamma ", "delta"]
+    client, _gen = await make_client({"p": fragments}, fragment_delay=0.05)
+    job = await _post_job(client, "p")
+    job_id = job["job_id"]
+
+    reader = SSEReader(await client.get(job["stream_url"]))
+    seen = []
+    while len(seen) < 2:
+        event = await reader.next_event(timeout=5)
+        if event["event"] == "chunk":
+            seen.append(event)
+    await client.post(f"/api/jobs/{job_id}/pause")
+    reader.close()
+    # Let generation finish while the page is disconnected and delivery paused.
+    for _ in range(60):
+        if (await _status(client, job_id))["state"] == "done":
+            break
+        await asyncio.sleep(0.05)
+
+    # Reconnect exactly like the page's "重连并补齐": last known SSE seq.
+    await client.post(f"/api/jobs/{job_id}/resume")
+    resumed = SSEReader(
+        await client.get(job["stream_url"] + f"?after={seen[-1]['id']}")
+    )
+    events = await resumed.collect_until_done()
+    indices = [item["parsed"]["index"] for item in seen] + [
+        event["parsed"]["index"] for event in events if event["event"] == "chunk"
+    ]
+    assert indices == list(range(len(fragments)))  # in order, none repeated
+    text = "".join(item["parsed"]["text"] for item in seen) + "".join(
+        chunks_of(events)
+    )
+    assert text == "".join(fragments)
+    assert done_of(events)["reason"] == "natural"
+
+
+async def test_queued_jobs_are_never_reclaimed_when_full(make_client):
+    # A gate freezes the worker on the first job so later jobs stay queued.
+    client, _gen = await make_client(
+        {"p": ["a", "b"]}, gate_prompt="p", max_retained_jobs=3
+    )
+    running = await _post_job(client, "p")
+    await asyncio.wait_for(_gen.gate_hit.wait(), timeout=5)
+    queued = [await _post_job(client, "p") for _ in range(2)]
+
+    # Store is full of live jobs: a new request is rejected with 503, not
+    # satisfied by evicting a queued job.
+    rejected = await client.post("/api/jobs", json={"prompt": "p", "stop_words": []})
+    assert rejected.status == 503
+    body = await rejected.json()
+    assert body["error"] == "retention_full"
+    assert body["max_retained_jobs"] == 3
+    for job in [running] + queued:
+        assert (await _status(client, job["job_id"]))["state"] in (
+            "queued",
+            "running",
+        )
+
+    _gen.release_gate.set()
+    for job in [running] + queued:
+        events = await _drain(client, job)
+        assert "".join(chunks_of(events)) == "ab"
+
+
+async def test_full_store_accepts_again_after_history_is_reclaimed(make_client):
+    # A gate keeps every retained job live (running/queued), so nothing is
+    # reclaimable while the store is full.
+    client, gen = await make_client(
+        {"p": ["x", "y"]}, gate_prompt="p", max_retained_jobs=2
+    )
+    first = await _post_job(client, "p")
+    await asyncio.wait_for(gen.gate_hit.wait(), timeout=5)
+    second = await _post_job(client, "p")  # stays queued: worker is gated
+
+    blocked = await client.post("/api/jobs", json={"prompt": "p", "stop_words": []})
+    assert blocked.status == 503
+    body = await blocked.json()
+    assert body["error"] == "retention_full"
+
+    # Release the worker and drain both jobs; their done events get delivered,
+    # freeing reclaimable slots so posting works again.
+    gen.release_gate.set()
+    await _drain(client, first)
+    await _drain(client, second)
+
+    third = await _post_job(client, "p")
+    events = await _drain(client, third)
+    assert "".join(chunks_of(events)) == "xy"
+    # The oldest delivered job was the one recycled.
+    assert (await client.get(f"/api/jobs/{first['job_id']}")).status == 404

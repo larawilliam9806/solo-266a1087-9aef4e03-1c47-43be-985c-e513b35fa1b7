@@ -13,6 +13,16 @@ Behavioural contract
   generation: events keep being appended to the job buffer.  On resume the
   buffer is replayed in order, each fragment exactly once.
 
+History retention
+-----------------
+At most ``MAX_RETAINED_JOBS`` replies are kept in memory.  A terminal job is
+only reclaimable once its ``done`` event has actually been delivered to a web
+page (or nobody ever subscribed to it) and no subscriber is still streaming
+it.  In particular, a job whose delivery was paused -- even one that finished
+generating in the background -- is pinned until the page resumes, replays the
+missing fragments through the same SSE cursor and receives the terminal
+event, so "resume" can never answer "任务不存在".
+
 Cursor protocol
 ---------------
 Every buffered event has a monotonically increasing ``seq`` that is also sent
@@ -50,8 +60,12 @@ MAX_RETAINED_JOBS = 200
 
 
 def _json_response(data, status: int = 200) -> web.Response:
+    headers = {"Retry-After": "5"} if status == 503 else None
     return web.json_response(
-        data, status=status, dumps=lambda obj: json.dumps(obj, ensure_ascii=False)
+        data,
+        status=status,
+        headers=headers,
+        dumps=lambda obj: json.dumps(obj, ensure_ascii=False),
     )
 
 
@@ -95,8 +109,31 @@ class Job:
     chunk_count: int = 0
     char_count: int = 0
     subscribers: int = 0
+    ever_subscribed: bool = False
+    # True once the terminal ``done`` event has been written out to a page.
+    # A paused reply that finished in the background stays retained until then.
+    done_delivered: bool = False
     events: list[dict] = field(default_factory=list)
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
+
+    @property
+    def reclaimable(self) -> bool:
+        """Whether history collection may remove this job.
+
+        Queued/running jobs are never reclaimed.  A terminal job that a page
+        has subscribed to is pinned until its ``done`` event has actually been
+        written to someone: a connection that drops while delivery is paused
+        (or during a browser reconnect) does not count as delivery, because the
+        page still owes itself an in-order replay.  An active subscriber also
+        pins the job, so a stream that is still open (or reconnecting) can
+        never hit "任务不存在".  A job nobody ever subscribed to has no
+        buffered delivery to protect and is reclaimable.
+        """
+        if not self.terminal or self.subscribers > 0:
+            return False
+        if not self.ever_subscribed:
+            return True
+        return self.done_delivered
 
     def snapshot(self) -> dict:
         return {
@@ -150,9 +187,15 @@ class Job:
             return self.delivery_paused
 
 
+class RetentionFullError(Exception):
+    """Raised when no reply can be retained: the cap is hit and nothing in
+    memory is reclaimable.  Already queued jobs keep generating as normal."""
+
+
 class Gateway:
-    def __init__(self, generator):
+    def __init__(self, generator, max_retained_jobs: int = MAX_RETAINED_JOBS):
         self.generator = generator
+        self.max_retained_jobs = max(1, int(max_retained_jobs))
         self.jobs: dict[str, Job] = {}
         self._queue: asyncio.Queue[Job | None] = asyncio.Queue()
         self._worker: asyncio.Task | None = None
@@ -171,7 +214,31 @@ class Gateway:
             if not job.terminal:
                 await job.finish("aborted")
 
+    def _prune_jobs(self, need_slots: int = 0) -> int:
+        """Drop oldest reclaimable terminal jobs until ``need_slots`` free
+        slots exist below the cap.
+
+        Paused-but-undelivered jobs are pinned (see ``Job.reclaimable``), so
+        collection never removes a task the page might still resume.
+        """
+        removed = 0
+        for job in list(self.jobs.values()):
+            if len(self.jobs) + need_slots <= self.max_retained_jobs:
+                break
+            if job.reclaimable:
+                self.jobs.pop(job.id, None)
+                removed += 1
+        return removed
+
     def create_job(self, prompt: str, stop_words: list[str]) -> Job:
+        # Collect history first so a fresh request reuses freed space.  When
+        # no slot can be freed every retained job is pinned (queued/running,
+        # or a paused reply whose done event is undelivered): reject the new
+        # request instead of evicting anything still needed.
+        self._prune_jobs(need_slots=1)
+        if len(self.jobs) >= self.max_retained_jobs:
+            raise RetentionFullError(self.max_retained_jobs)
+
         job = Job(
             id=uuid.uuid4().hex[:12],
             prompt=prompt,
@@ -180,15 +247,7 @@ class Gateway:
         )
         self.jobs[job.id] = job
         self._queue.put_nowait(job)
-        self._prune_jobs()
         return job
-
-    def _prune_jobs(self, keep: int = MAX_RETAINED_JOBS) -> None:
-        excess = len(self.jobs) - keep
-        if excess <= 0:
-            return
-        for job_id in [job.id for job in self.jobs.values() if job.terminal][:excess]:
-            self.jobs.pop(job_id, None)
 
     def jobs_ahead(self, job: Job) -> int:
         """How many queued or running jobs precede ``job`` in FIFO order."""
@@ -311,9 +370,13 @@ async def _stream_events(request: web.Request) -> web.StreamResponse:
     await response.prepare(request)
     async with job.cond:
         job.subscribers += 1
+        # Once a page has held a stream it is owed an in-order replay, so the
+        # job must not be reclaimed before the terminal event reaches it.
+        job.ever_subscribed = True
 
     cursor = _parse_cursor(request)
     last_ping = time.monotonic()
+    wrote_done = False
     try:
         await response.write(b"retry: 1000\n\n")
         while True:
@@ -322,6 +385,11 @@ async def _stream_events(request: web.Request) -> web.StreamResponse:
                 await response.write(_sse_bytes(event))
                 cursor = event["seq"] + 1
                 last_ping = time.monotonic()
+                if event["type"] == "done":
+                    # Only a *successful* write of the terminal event counts:
+                    # a connection that drops while delivery is paused must not
+                    # make this paused reply eligible for collection.
+                    wrote_done = True
                 continue
             if finished:
                 break
@@ -335,6 +403,10 @@ async def _stream_events(request: web.Request) -> web.StreamResponse:
     finally:
         async with job.cond:
             job.subscribers = max(0, job.subscribers - 1)
+            if wrote_done:
+                # The page received the terminal event, so history collection
+                # may recycle this reply once no stream is attached.
+                job.done_delivered = True
         try:
             await response.write_eof()
         except (ConnectionResetError, BrokenPipeError):
@@ -359,7 +431,20 @@ async def _create_job(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text=f"prompt 最长 {MAX_PROMPT_CHARS} 个字符")
 
     stop_words = _parse_stop_words(body.get("stop_words"))
-    job = gateway.create_job(prompt, stop_words)
+    try:
+        job = gateway.create_job(prompt, stop_words)
+    except RetentionFullError as exc:
+        # Nothing can be retained: every slot holds a live job or a paused
+        # reply that still owes the page its terminal event.  Jobs already in
+        # the queue are unaffected and keep generating.
+        return _json_response(
+            {
+                "error": "retention_full",
+                "message": "服务暂存已满，请稍后重试（已提交的任务会照常生成）",
+                "max_retained_jobs": exc.args[0],
+            },
+            status=503,
+        )
     return _json_response(
         {
             "job_id": job.id,
@@ -406,24 +491,32 @@ async def _healthz(_request: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
 
-async def _gateway_ctx(app: web.Application):
-    gateway = Gateway(app[GENERATOR_KEY])
-    app[GATEWAY_KEY] = gateway
-    gateway.start()
-    try:
-        yield
-    finally:
-        await gateway.stop()
-
-
 GENERATOR_KEY: web.AppKey = web.AppKey("generator", object)
 GATEWAY_KEY: web.AppKey = web.AppKey("gateway", Gateway)
 
 
-def create_app(generator=None) -> web.Application:
+def create_app(generator=None, max_retained_jobs: int | None = None) -> web.Application:
+    if max_retained_jobs is None:
+        try:
+            max_retained_jobs = int(os.environ.get("MAX_RETAINED_JOBS", str(MAX_RETAINED_JOBS)))
+        except ValueError:
+            max_retained_jobs = MAX_RETAINED_JOBS
     app = web.Application(client_max_size=64 * 1024)
     app[GENERATOR_KEY] = generator or LocalGenerator.from_env()
-    app.cleanup_ctx.append(_gateway_ctx)
+
+    async def _ctx(application: web.Application):
+        gateway = Gateway(
+            application[GENERATOR_KEY],
+            max_retained_jobs=max_retained_jobs,
+        )
+        application[GATEWAY_KEY] = gateway
+        gateway.start()
+        try:
+            yield
+        finally:
+            await gateway.stop()
+
+    app.cleanup_ctx.append(_ctx)
     app.router.add_get("/", _index)
     app.router.add_get("/healthz", _healthz)
     app.router.add_static("/static/", STATIC_DIR)

@@ -10,6 +10,7 @@ services:
     environment:
       PORT: "8080"
       TOKEN_DELAY_MS: "${TOKEN_DELAY_MS:-35}"
+      MAX_RETAINED_JOBS: "${MAX_RETAINED_JOBS:-200}"
     restart: unless-stopped
     healthcheck:
       test:

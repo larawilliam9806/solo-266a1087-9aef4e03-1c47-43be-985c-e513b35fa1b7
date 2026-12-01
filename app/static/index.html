@@ -539,7 +539,11 @@
         `/api/jobs/${encodeURIComponent(job.jobId)}/${target ? "pause" : "resume"}`,
         { method: "POST" }
       );
-      if (!resp.ok) throw new Error(await resp.text());
+      if (!resp.ok) {
+        const err = new Error((await resp.text()).trim() || `HTTP ${resp.status}`);
+        err.status = resp.status;
+        throw err;
+      }
       const data = await resp.json();
       job.paused = data.paused;
       renderBadge(job);
@@ -548,12 +552,22 @@
       if (target) {
         // Confirm generation keeps running without delivery.
         setTimeout(() => refreshStatus(job), 200);
+      } else {
+        // Resuming replays the buffered tail over the existing SSE cursor;
+        // make sure a stream is open to receive it.
+        if (!job.eventSource || job.eventSource.readyState === EventSource.CLOSED) {
+          connect(job, job.lastSeq >= 0 ? job.lastSeq : undefined);
+        }
       }
       toast(target
         ? "已暂停接收；后台继续生成，恢复后按序补齐"
         : "已恢复接收，正在补齐暂停期间的内容");
     } catch (err) {
-      toast("操作失败：" + err.message);
+      if (err.status === 404 || /任务不存在/.test(err.message || "")) {
+        toast("该任务已被历史回收，无法恢复");
+      } else {
+        toast("操作失败：" + err.message);
+      }
     } finally {
       job.pauseBtn.disabled = job.done;
     }
@@ -636,7 +650,19 @@
           stop_words: parseStopWords(stopEl.value),
         }),
       });
-      if (!resp.ok) throw new Error((await resp.text()).trim() || `HTTP ${resp.status}`);
+      if (!resp.ok) {
+        let message = `HTTP ${resp.status}`;
+        try {
+          const errBody = await resp.json();
+          if (errBody && errBody.message) message = errBody.message;
+        } catch (_) {
+          const text = (await resp.text()).trim();
+          if (text) message = text;
+        }
+        const err = new Error(message);
+        err.status = resp.status;
+        throw err;
+      }
       const data = await resp.json();
       const job = createJobCard(data.job_id, prompt, parseStopWords(stopEl.value));
       job.status.jobs_ahead = data.jobs_ahead;
@@ -645,7 +671,10 @@
       connect(job);
       updateQueueInfo();
     } catch (err) {
-      showNotice("发起失败：" + err.message);
+      // Retention full: queued jobs still run; the page only asks to retry later.
+      showNotice(err.status === 503
+        ? `服务暂存已满，请稍后重试。已提交的任务会照常生成。（${err.message}）`
+        : "发起失败：" + err.message);
     } finally {
       startBtn.disabled = false;
     }
