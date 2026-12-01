@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>客服回复流式网关</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #16213b;
+    --panel-2: #1d2b4a;
+    --line: #2b3a5c;
+    --text: #e6edf7;
+    --muted: #93a4c3;
+    --accent: #5b9dff;
+    --accent-2: #7c6cff;
+    --ok: #35c48d;
+    --warn: #f2b544;
+    --danger: #ff6b81;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    font-family: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background:
+      radial-gradient(1200px 600px at 10% -10%, rgba(91,157,255,.18), transparent 60%),
+      radial-gradient(900px 500px at 110% 10%, rgba(124,108,255,.14), transparent 55%),
+      var(--bg);
+    color: var(--text);
+  }
+  header {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 38px 24px 12px;
+  }
+  header h1 {
+    margin: 0 0 8px;
+    font-size: 26px;
+    letter-spacing: .5px;
+  }
+  header p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.7;
+  }
+  main {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 16px 24px 72px;
+    display: grid;
+    gap: 22px;
+  }
+  .panel {
+    background: linear-gradient(180deg, rgba(255,255,255,.02), transparent), var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 20px;
+    box-shadow: 0 18px 50px rgba(0,0,0,.25);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: 1.4fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 760px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  label {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin: 0 0 7px;
+    letter-spacing: .3px;
+  }
+  textarea, input[type=text] {
+    width: 100%;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: #0d1526;
+    color: var(--text);
+    padding: 12px 13px;
+    font-size: 14px;
+    line-height: 1.6;
+    outline: none;
+    transition: border-color .15s, box-shadow .15s;
+    font-family: inherit;
+  }
+  textarea { min-height: 96px; resize: vertical; }
+  textarea:focus, input[type=text]:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(91,157,255,.16);
+  }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 16px;
+    flex-wrap: wrap;
+  }
+  button {
+    border: 0;
+    border-radius: 10px;
+    padding: 11px 18px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    color: #fff;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    transition: filter .15s, transform .05s, opacity .15s;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.08); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost {
+    background: transparent;
+    border: 1px solid var(--line);
+    color: var(--text);
+    font-weight: 500;
+  }
+  button.ghost:hover:not(:disabled) { border-color: var(--accent); }
+  button.warn { background: linear-gradient(135deg, #e8a33a, #e07a3f); }
+  .jobs {
+    display: grid;
+    gap: 16px;
+  }
+  .job {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .job-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 13px 16px;
+    background: var(--panel-2);
+    border-bottom: 1px solid var(--line);
+    flex-wrap: wrap;
+  }
+  .job-title {
+    font-size: 13px;
+    color: var(--muted);
+    flex: 1;
+    min-width: 160px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .job-id {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #6f82a6;
+    font-size: 11px;
+  }
+  .badge {
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .badge.queued { color: var(--warn); border-color: rgba(242,181,68,.4); }
+  .badge.running { color: var(--accent); border-color: rgba(91,157,255,.45); }
+  .badge.paused { color: var(--danger); border-color: rgba(255,107,129,.45); }
+  .badge.done { color: var(--ok); border-color: rgba(53,196,141,.4); }
+  .output {
+    padding: 16px;
+    min-height: 74px;
+    font-size: 15px;
+    line-height: 1.85;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .output .cursor {
+    display: inline-block;
+    width: 8px;
+    height: 1.1em;
+    margin-left: 2px;
+    vertical-align: -2px;
+    background: var(--accent);
+    border-radius: 2px;
+    animation: blink 1s steps(2, start) infinite;
+  }
+  @keyframes blink { to { visibility: hidden; } }
+  .empty { color: #5d6f92; font-style: italic; font-size: 13px; }
+  .job-foot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    border-top: 1px solid var(--line);
+    background: rgba(0,0,0,.12);
+    flex-wrap: wrap;
+  }
+  .job-foot .meta {
+    color: var(--muted);
+    font-size: 12px;
+    flex: 1;
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .job-foot .meta span + span::before {
+    content: "·";
+    margin: 0 8px;
+    opacity: .6;
+  }
+  .meta b { color: var(--text); font-weight: 600; }
+  .job-foot .btns { display: flex; gap: 8px; }
+  .job-foot button { padding: 7px 13px; font-size: 12px; }
+  .notice {
+    margin-top: 14px;
+    padding: 10px 13px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    border: 1px solid rgba(255,107,129,.35);
+    background: rgba(255,107,129,.08);
+    color: #ffb3bf;
+    display: none;
+  }
+  .notice.show { display: block; }
+  .toast {
+    position: fixed;
+    right: 22px;
+    bottom: 22px;
+    background: #223454;
+    border: 1px solid var(--line);
+    color: var(--text);
+    padding: 11px 16px;
+    border-radius: 10px;
+    font-size: 13px;
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity .2s, transform .2s;
+    pointer-events: none;
+    max-width: 320px;
+  }
+  .toast.show { opacity: 1; transform: none; }
+  .legend {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    color: var(--muted);
+    font-size: 12px;
+    margin-top: 4px;
+  }
+  .legend span::before {
+    content: "";
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    margin-right: 6px;
+    background: var(--accent);
+  }
+  .legend .q::before { background: var(--warn); }
+  .legend .p::before { background: var(--danger); }
+  .legend .d::before { background: var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1>客服回复 · 流式网关</h1>
+  <p>本地逐 token 生成，服务一次只生成一条回复；停词可跨片段截断，暂停接收不会暂停生成。</p>
+</header>
+<main>
+  <section class="panel">
+    <div class="grid">
+      <div>
+        <label for="prompt">用户问题</label>
+        <textarea id="prompt" placeholder="例如：我买的商品想申请退款，多久能到账？">我买的商品想申请退款，多久能到账？</textarea>
+      </div>
+      <div>
+        <label for="stopwords">停词（每行一个，命中后从停词开头起都不再输出）</label>
+        <textarea id="stopwords" placeholder="例如：银行&#10;工作日"></textarea>
+        <div class="hint">停词按字面匹配、区分大小写；即使被拆到多个 token 里也能截断。</div>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="start" type="button">发起生成</button>
+      <button id="clear" class="ghost" type="button">清空会话</button>
+      <span id="queueInfo" class="hint"></span>
+    </div>
+    <div class="legend">
+      <span class="q">排队中</span>
+      <span>生成中</span>
+      <span class="p">已暂停接收</span>
+      <span class="d">已完成</span>
+    </div>
+    <div id="notice" class="notice"></div>
+  </section>
+
+  <section id="jobs" class="jobs"></section>
+</main>
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const MAX_JOBS = 12;
+  const jobsEl = document.getElementById("jobs");
+  const promptEl = document.getElementById("prompt");
+  const stopEl = document.getElementById("stopwords");
+  const startBtn = document.getElementById("start");
+  const clearBtn = document.getElementById("clear");
+  const queueInfo = document.getElementById("queueInfo");
+  const notice = document.getElementById("notice");
+  const toastEl = document.getElementById("toast");
+
+  /** job_id -> { jobId, el, output, badge, meta, pauseBtn, reconnectBtn,
+   *             eventSource, text, lastIndex, lastSeq, status, paused, done }
+   *  lastIndex is the server-side chunk index (dedupe);
+   *  lastSeq is the SSE event id (resume cursor). */
+  const jobs = new Map();
+  let toastTimer = null;
+
+  function toast(message) {
+    toastEl.textContent = message;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
+  }
+
+  function showNotice(message) {
+    notice.textContent = message;
+    notice.classList.add("show");
+  }
+
+  function clearNotice() {
+    notice.classList.remove("show");
+    notice.textContent = "";
+  }
+
+  function escapeHtml(text) {
+    return text.replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    })[ch]);
+  }
+
+  function parseStopWords(raw) {
+    return raw.split(/[\n,，;；]+/).map((s) => s.trim()).filter(Boolean);
+  }
+
+  function stateLabel(job) {
+    if (job.done) {
+      if (job.status.reason === "natural") return { cls: "done", text: "自然结束" };
+      if (job.status.reason === "stopword") return { cls: "done", text: "已停止（命中停词）" };
+      return { cls: "paused", text: "生成出错" };
+    }
+    if (job.paused) {
+      if (job.status.state === "done") {
+        return { cls: "paused", text: "生成已结束 · 待恢复接收" };
+      }
+      return { cls: "paused", text: "已暂停接收（生成继续）" };
+    }
+    if (job.status.state === "running") return { cls: "running", text: "生成中" };
+    return { cls: "queued", text: "排队中" };
+  }
+
+  function renderBadge(job) {
+    const label = stateLabel(job);
+    job.badge.className = "badge " + label.cls;
+    job.badge.textContent = label.text;
+  }
+
+  function renderMeta(job) {
+    const s = job.status;
+    const parts = [];
+    const add = (html) => parts.push(`<span>${html}</span>`);
+    if (typeof s.jobs_ahead === "number" && !job.done && s.state !== "done") {
+      add(s.jobs_ahead > 0
+        ? `前面还有 <b>${s.jobs_ahead}</b> 条`
+        : "<b>正在处理</b>");
+    }
+    add(`已接收 <b>${job.lastIndex + 1}</b> 段`);
+    add(`正文 <b>${job.text.length}</b> 字`);
+    if (job.paused) {
+      add(`服务端已生成 <b>${s.chunk_count ?? 0}</b> 段，等待恢复后补齐`);
+    }
+    if (job.done && typeof s.matched === "string" && s.matched !== "") {
+      add(`命中停词 <b>${escapeHtml(s.matched)}</b>`);
+    }
+    job.meta.innerHTML = parts.join("");
+    job.pauseBtn.textContent = job.paused ? "恢复接收" : "暂停接收";
+    job.pauseBtn.classList.toggle("warn", job.paused);
+    job.pauseBtn.disabled = job.done;
+  }
+
+  function renderOutput(job) {
+    if (!job.text) {
+      job.output.innerHTML = job.done
+        ? '<span class="empty">（没有可发送的正文）</span>'
+        : '<span class="empty">等待生成…</span>';
+      return;
+    }
+    const cursor = job.done ? "" : '<span class="cursor"></span>';
+    job.output.innerHTML = escapeHtml(job.text) + cursor;
+    // Keep the latest text in view when the card overflows.
+    const rect = job.el.getBoundingClientRect();
+    if (rect.bottom < window.innerHeight + 40 && rect.top < 0) {
+      job.el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
+
+  function updateQueueInfo() {
+    const active = [...jobs.values()].filter((job) => !job.done);
+    if (!active.length) {
+      queueInfo.textContent = "";
+      return;
+    }
+    const running = active.filter((job) => job.status.state === "running").length;
+    const paused = active.filter((job) => job.paused).length;
+    queueInfo.textContent =
+      `进行中 ${active.length} 条` +
+      (running ? "，服务正在生成 1 条" : "，等待服务取任务") +
+      (paused ? `，${paused} 条暂停接收` : "");
+  }
+
+  function applyChunk(job, data) {
+    // Each fragment carries its server-side index.  Ignore repeats from
+    // reconnects so a fragment is only ever shown once.
+    if (typeof data.index !== "number" || data.index <= job.lastIndex) return;
+    if (data.index !== job.lastIndex + 1) {
+      // A gap means text was missed.  Discard what we have and re-sync from
+      // the start of the server buffer; every fragment is then shown once.
+      job.text = "";
+      job.lastIndex = -1;
+      job.lastSeq = -1;
+      connect(job);
+      return;
+    }
+    job.text += data.text;
+    job.lastIndex = data.index;
+    renderOutput(job);
+    renderMeta(job);
+    renderBadge(job);
+  }
+
+  function applyDone(job, data) {
+    job.done = true;
+    job.status = Object.assign({}, job.status, data, { state: "done" });
+    if (typeof data.chunk_count === "number") {
+      job.status.chunk_count = data.chunk_count;
+    }
+    renderOutput(job);
+    renderMeta(job);
+    renderBadge(job);
+    updateQueueInfo();
+  }
+
+  function rememberSeq(job, event) {
+    if (event && event.lastEventId !== "" && event.lastEventId !== undefined) {
+      const seq = Number(event.lastEventId);
+      if (Number.isFinite(seq)) job.lastSeq = seq;
+    }
+  }
+
+  function connect(job, afterSeq) {
+    if (job.eventSource) {
+      job.eventSource.close();
+      job.eventSource = null;
+    }
+    const cursor = typeof afterSeq === "number" && afterSeq >= 0
+      ? afterSeq
+      : (job.lastSeq >= 0 ? job.lastSeq : undefined);
+    const url = `/api/jobs/${encodeURIComponent(job.jobId)}/events` +
+      (cursor !== undefined ? `?after=${cursor}` : "");
+    const source = new EventSource(url);
+    job.eventSource = source;
+
+    source.addEventListener("start", (event) => {
+      rememberSeq(job, event);
+      job.status.state = "running";
+      renderBadge(job);
+      renderMeta(job);
+      updateQueueInfo();
+    });
+
+    source.addEventListener("chunk", (event) => {
+      rememberSeq(job, event);
+      let data;
+      try { data = JSON.parse(event.data); } catch (_) { return; }
+      applyChunk(job, data);
+    });
+
+    source.addEventListener("done", (event) => {
+      rememberSeq(job, event);
+      let data;
+      try { data = JSON.parse(event.data); } catch (_) { return; }
+      applyDone(job, data);
+      source.close();
+      job.eventSource = null;
+    });
+
+    source.addEventListener("error", () => {
+      if (job.done) return;
+      // EventSource reconnects on its own and the browser sends Last-Event-ID;
+      // the server replays only the missing tail, each fragment once.
+      if (source.readyState === EventSource.CLOSED) {
+        job.badge.className = "badge paused";
+        job.badge.textContent = "连接已断开，请重连";
+        return;
+      }
+      job.badge.className = "badge queued";
+      job.badge.textContent = "连接中断，正在重连…";
+    });
+  }
+
+  async function refreshStatus(job) {
+    if (job.done) return;
+    try {
+      const resp = await fetch(`/api/jobs/${encodeURIComponent(job.jobId)}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      job.status = Object.assign({}, job.status, data);
+      // Keep the pause indicator truthful even after a reconnect or reload.
+      // The SSE connection may still be catching up, so the done event, not
+      // this poll, finishes the rendering.
+      job.paused = Boolean(data.paused);
+      renderBadge(job);
+      renderMeta(job);
+      updateQueueInfo();
+    } catch (_) {
+      /* transient */
+    }
+  }
+
+  async function togglePause(job) {
+    if (job.done) return;
+    const target = !job.paused;
+    job.pauseBtn.disabled = true;
+    try {
+      const resp = await fetch(
+        `/api/jobs/${encodeURIComponent(job.jobId)}/${target ? "pause" : "resume"}`,
+        { method: "POST" }
+      );
+      if (!resp.ok) throw new Error(await resp.text());
+      const data = await resp.json();
+      job.paused = data.paused;
+      renderBadge(job);
+      renderMeta(job);
+      updateQueueInfo();
+      if (target) {
+        // Confirm generation keeps running without delivery.
+        setTimeout(() => refreshStatus(job), 200);
+      }
+      toast(target
+        ? "已暂停接收；后台继续生成，恢复后按序补齐"
+        : "已恢复接收，正在补齐暂停期间的内容");
+    } catch (err) {
+      toast("操作失败：" + err.message);
+    } finally {
+      job.pauseBtn.disabled = job.done;
+    }
+  }
+
+  function createJobCard(jobId, prompt, stopWords) {
+    const el = document.createElement("article");
+    el.className = "job";
+    el.innerHTML = `
+      <div class="job-head">
+        <span class="badge queued">排队中</span>
+        <span class="job-title"></span>
+        <span class="job-id"></span>
+      </div>
+      <div class="output"><span class="empty">等待生成…</span></div>
+      <div class="job-foot">
+        <div class="meta"></div>
+        <div class="btns">
+          <button class="ghost pause" type="button">暂停接收</button>
+          <button class="ghost reconnect" type="button">重连并补齐</button>
+        </div>
+      </div>`;
+    el.querySelector(".job-title").textContent = prompt;
+    el.querySelector(".job-title").title = prompt +
+      (stopWords.length ? `\n停词：${stopWords.join("、")}` : "");
+    el.querySelector(".job-id").textContent = jobId;
+
+    const job = {
+      jobId,
+      prompt,
+      stopWords,
+      el,
+      output: el.querySelector(".output"),
+      badge: el.querySelector(".badge"),
+      meta: el.querySelector(".meta"),
+      pauseBtn: el.querySelector(".pause"),
+      reconnectBtn: el.querySelector(".reconnect"),
+      eventSource: null,
+      text: "",
+      lastIndex: -1,
+      lastSeq: -1,
+      status: { state: "queued", jobs_ahead: 0, chunk_count: 0, matched: null },
+      paused: false,
+      done: false,
+    };
+    job.pauseBtn.addEventListener("click", () => togglePause(job));
+    job.reconnectBtn.addEventListener("click", () => {
+      if (job.done) {
+        toast("该条已结束");
+        return;
+      }
+      connect(job, job.lastSeq >= 0 ? job.lastSeq : undefined);
+      toast("已重新连接，继续补齐未收到的片段");
+    });
+
+    jobs.set(jobId, job);
+    jobsEl.appendChild(el);
+    return job;
+  }
+
+  async function startGeneration() {
+    const prompt = promptEl.value.trim();
+    if (!prompt) {
+      promptEl.focus();
+      toast("请先填写用户问题");
+      return;
+    }
+    if (jobs.size >= MAX_JOBS) {
+      toast(`会话里最多保留 ${MAX_JOBS} 条，请先清空`);
+      return;
+    }
+    clearNotice();
+    startBtn.disabled = true;
+    try {
+      const resp = await fetch("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt,
+          stop_words: parseStopWords(stopEl.value),
+        }),
+      });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || `HTTP ${resp.status}`);
+      const data = await resp.json();
+      const job = createJobCard(data.job_id, prompt, parseStopWords(stopEl.value));
+      job.status.jobs_ahead = data.jobs_ahead;
+      renderBadge(job);
+      renderMeta(job);
+      connect(job);
+      updateQueueInfo();
+    } catch (err) {
+      showNotice("发起失败：" + err.message);
+    } finally {
+      startBtn.disabled = false;
+    }
+  }
+
+  startBtn.addEventListener("click", startGeneration);
+  promptEl.addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      startGeneration();
+    }
+  });
+
+  clearBtn.addEventListener("click", () => {
+    for (const job of jobs.values()) {
+      if (job.eventSource) job.eventSource.close();
+    }
+    jobs.clear();
+    jobsEl.innerHTML = "";
+    clearNotice();
+    updateQueueInfo();
+    toast("会话已清空");
+  });
+
+  // Poll non-terminal jobs so queue position and paused-generation counters
+  // stay accurate even when no SSE chunk arrives (paused delivery).
+  setInterval(() => {
+    for (const job of jobs.values()) {
+      refreshStatus(job);
+    }
+  }, 1000);
+
+  window.addEventListener("beforeunload", () => {
+    for (const job of jobs.values()) {
+      if (job.eventSource) job.eventSource.close();
+    }
+  });
+})();
+</script>
+</body>
+</html>
